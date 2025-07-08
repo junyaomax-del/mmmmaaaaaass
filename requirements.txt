@@ -7,8 +7,8 @@ PyQt5>=5.15.10 ; python_version <= "3.8"
 numpy<2
 urllib3
 jaconv
-torch
-torchvision
+#torch
+#torchvision
 transformers
 mecab-python3; sys_platform == 'darwin'
 fugashi
