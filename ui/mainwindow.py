@@ -621,6 +621,9 @@ class MainWindow(mainwindow_cls):
             self.titleBar.setTitleContent(page_name=self.imgtrans_proj.current_img)
             self.module_manager.handle_page_changed()
             self.drawingPanel.handle_page_changed()
+            # 更新导航器
+            self.update_navigator_image()
+            self.update_navigator_viewport()
             
         self.page_changing = False
 
@@ -644,6 +647,7 @@ class MainWindow(mainwindow_cls):
         self.titleBar.exporttstyle_trigger.connect(self.export_tstyles)
         self.titleBar.darkmode_trigger.connect(self.on_darkmode_triggered)
         self.titleBar.merge_tool_trigger.connect(self.on_open_merge_tool)
+        self.titleBar.navigator_trigger.connect(self.on_open_navigator)
 
         shortcutA = QShortcut(QKeySequence("A"), self)
         shortcutA.activated.connect(self.shortcutBefore)
@@ -991,6 +995,209 @@ class MainWindow(mainwindow_cls):
         # 显示结果
         total = success_count + fail_count
         QMessageBox.information(self, "完成", f"区域合并完成\n成功: {success_count}/{total}\n失败: {fail_count}/{total}")
+
+    def on_open_navigator(self):
+        """打开/关闭导航器窗口"""
+        if not hasattr(self, 'navigator_dialog') or self.navigator_dialog is None:
+            from .navigator_widget import NavigatorDialog
+            
+            self.navigator_dialog = NavigatorDialog(self)
+            self.navigator_dialog.navigator.navigation_requested.connect(self.on_navigator_navigation)
+            self.navigator_dialog.zoom_changed.connect(self.on_navigator_zoom_changed)
+            self.navigator_dialog.zoom_at_point.connect(self.on_navigator_zoom_at_point)
+            self.navigator_dialog.viewport_update_requested.connect(self.update_navigator_viewport)
+            
+            # 连接画布缩放变化信号
+            self.canvas.scalefactor_changed.connect(self.on_canvas_scale_changed)
+            self.canvas.gv.view_resized.connect(self.update_navigator_viewport)
+            
+            # 连接滚动条变化信号以实时更新视口
+            self.canvas.hscroll_bar.valueChanged.connect(self.update_navigator_viewport)
+            self.canvas.vscroll_bar.valueChanged.connect(self.update_navigator_viewport)
+            
+            # 连接鼠标位置变化信号
+            self.canvas.mouse_pos_changed.connect(self.on_canvas_mouse_pos_changed)
+            
+            # 加载配置
+            self.navigator_dialog.load_config()
+        
+        if self.navigator_dialog.isVisible():
+            # 如果已显示，则关闭（切换功能）
+            self.navigator_dialog.hide()
+        else:
+            # 显示导航器
+            self.navigator_dialog.show()
+            self.update_navigator_image()
+            self.update_navigator_viewport()
+            self.on_canvas_scale_changed()
+    
+    def update_navigator_image(self):
+        """更新导航器中的图像"""
+        if not hasattr(self, 'navigator_dialog') or self.navigator_dialog is None:
+            return
+        if not self.navigator_dialog.isVisible():
+            return
+        
+        if self.imgtrans_proj.img_valid:
+            # 使用当前显示的图像
+            if self.canvas.base_pixmap is not None:
+                self.navigator_dialog.set_image(self.canvas.base_pixmap)
+            elif self.imgtrans_proj.inpainted_valid:
+                from .misc import ndarray2pixmap
+                pixmap = ndarray2pixmap(self.imgtrans_proj.inpainted_array)
+                self.navigator_dialog.set_image(pixmap)
+        else:
+            self.navigator_dialog.set_image(None)
+    
+    def update_navigator_viewport(self):
+        """更新导航器中的视口矩形"""
+        if not hasattr(self, 'navigator_dialog') or self.navigator_dialog is None:
+            return
+        if not self.navigator_dialog.isVisible():
+            return
+        if not self.imgtrans_proj.img_valid:
+            return
+        
+        # 获取画布视口信息
+        gv = self.canvas.gv
+        
+        # 获取原始图像大小（未缩放的 baseLayer.rect）
+        base_rect = self.canvas.baseLayer.rect()
+        if base_rect.width() <= 0 or base_rect.height() <= 0:
+            return
+        
+        img_width = base_rect.width()
+        img_height = base_rect.height()
+        
+        # 获取缩放因子
+        scale = self.canvas.scale_factor
+        if scale <= 0:
+            scale = 1.0
+        
+        # 获取视口在场景中的可见区域
+        viewport_rect = gv.viewport().rect()
+        visible_scene_rect = gv.mapToScene(viewport_rect).boundingRect()
+        
+        # 将场景坐标转换为 baseLayer 的本地坐标（即原始图像坐标）
+        vis_x = visible_scene_rect.x() / scale
+        vis_y = visible_scene_rect.y() / scale
+        vis_w = visible_scene_rect.width() / scale
+        vis_h = visible_scene_rect.height() / scale
+        
+        # 计算可见区域与图像区域的交集
+        # 图像区域是 (0, 0, img_width, img_height)
+        left = max(0.0, vis_x)
+        top = max(0.0, vis_y)
+        right = min(img_width, vis_x + vis_w)
+        bottom = min(img_height, vis_y + vis_h)
+        
+        # 如果视口完全包含图像（图像完全可见），则红框应覆盖整个缩略图
+        # 检查：如果可见宽度 >= 图像宽度 且 可见区域包含整个图像
+        if vis_w >= img_width and vis_x <= 0 and (vis_x + vis_w) >= img_width:
+            left = 0.0
+            right = img_width
+        if vis_h >= img_height and vis_y <= 0 and (vis_y + vis_h) >= img_height:
+            top = 0.0
+            bottom = img_height
+        
+        # 计算视口比例
+        x_ratio = left / img_width
+        y_ratio = top / img_height
+        width_ratio = (right - left) / img_width
+        height_ratio = (bottom - top) / img_height
+        
+        # 确保范围有效
+        x_ratio = max(0.0, min(1.0, x_ratio))
+        y_ratio = max(0.0, min(1.0, y_ratio))
+        width_ratio = max(0.0, min(1.0, width_ratio))
+        height_ratio = max(0.0, min(1.0, height_ratio))
+        
+        self.navigator_dialog.set_viewport(x_ratio, y_ratio, width_ratio, height_ratio)
+    
+    def on_navigator_navigation(self, x_ratio: float, y_ratio: float):
+        """处理导航器中的导航请求"""
+        if not self.imgtrans_proj.img_valid:
+            return
+        
+        scene_rect = self.canvas.sceneRect()
+        gv = self.canvas.gv
+        
+        # 计算目标场景坐标
+        target_x = x_ratio * scene_rect.width()
+        target_y = y_ratio * scene_rect.height()
+        
+        # 将视图中心移动到目标位置
+        gv.centerOn(target_x, target_y)
+        
+        # 更新视口显示
+        self.update_navigator_viewport()
+    
+    def on_navigator_zoom_changed(self, zoom_percentage: int):
+        """处理导航器中的缩放变化"""
+        if not self.imgtrans_proj.img_valid:
+            return
+        
+        # 计算新的缩放因子
+        new_scale = zoom_percentage / 100.0
+        current_scale = self.canvas.scale_factor
+        
+        if abs(new_scale - current_scale) > 0.001:
+            factor = new_scale / current_scale
+            self.canvas.scaleImage(factor)
+
+    def on_navigator_zoom_at_point(self, zoom_percentage: int, x_ratio: float, y_ratio: float):
+        """处理导航器中以指定位置为中心的缩放"""
+        if not self.imgtrans_proj.img_valid:
+            return
+        
+        # 获取原始图像大小
+        base_rect = self.canvas.baseLayer.rect()
+        img_width = base_rect.width()
+        img_height = base_rect.height()
+        
+        # 计算目标点在图像上的坐标
+        target_img_x = x_ratio * img_width
+        target_img_y = y_ratio * img_height
+        
+        # 计算新的缩放因子
+        new_scale = zoom_percentage / 100.0
+        current_scale = self.canvas.scale_factor
+        
+        if abs(new_scale - current_scale) > 0.001:
+            # 计算目标点在场景中的坐标（缩放前）
+            target_scene_x = target_img_x * current_scale
+            target_scene_y = target_img_y * current_scale
+            
+            # 执行缩放
+            factor = new_scale / current_scale
+            self.canvas.scaleImage(factor)
+            
+            # 计算目标点在场景中的新坐标（缩放后）
+            new_target_scene_x = target_img_x * new_scale
+            new_target_scene_y = target_img_y * new_scale
+            
+            # 将视图中心移动到目标点
+            self.canvas.gv.centerOn(new_target_scene_x, new_target_scene_y)
+    
+    def on_canvas_scale_changed(self):
+        """画布缩放变化时更新导航器"""
+        if not hasattr(self, 'navigator_dialog') or self.navigator_dialog is None:
+            return
+        if not self.navigator_dialog.isVisible():
+            return
+        
+        zoom_percentage = int(self.canvas.scale_factor * 100)
+        self.navigator_dialog.set_zoom_value(zoom_percentage)
+        self.update_navigator_viewport()
+
+    def on_canvas_mouse_pos_changed(self, pos):
+        """画布鼠标位置变化时更新导航器"""
+        if not hasattr(self, 'navigator_dialog') or self.navigator_dialog is None:
+            return
+        if not self.navigator_dialog.isVisible():
+            return
+        
+        self.navigator_dialog.set_canvas_mouse_pos(pos)
 
     def on_req_update_pagetext(self):
         if self.canvas.text_change_unsaved():
