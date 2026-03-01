@@ -1,8 +1,10 @@
 import numpy as np
 from typing import List, Union
 import os
+import copy
+import math
 
-from qtpy.QtWidgets import QApplication, QSlider, QMenu, QGraphicsScene, QGraphicsSceneDragDropEvent , QGraphicsView, QGraphicsSceneDragDropEvent, QGraphicsRectItem, QGraphicsItem, QScrollBar, QGraphicsPixmapItem, QGraphicsSceneMouseEvent, QGraphicsSceneContextMenuEvent, QRubberBand
+from qtpy.QtWidgets import QApplication, QSlider, QMenu, QGraphicsScene, QGraphicsSceneDragDropEvent , QGraphicsView, QGraphicsSceneDragDropEvent, QGraphicsRectItem, QGraphicsItem, QScrollBar, QGraphicsPixmapItem, QGraphicsSceneMouseEvent, QGraphicsSceneContextMenuEvent, QRubberBand, QAction
 from qtpy.QtCore import Qt, QDateTime, QRectF, QPointF, QPoint, Signal, QSizeF, QEvent
 from qtpy.QtGui import QKeySequence, QPixmap, QImage, QHideEvent, QKeyEvent, QWheelEvent, QResizeEvent, QPainter, QPen, QPainterPath, QCursor, QNativeGestureEvent
 
@@ -20,6 +22,7 @@ from .page_search_widget import PageSearchWidget
 from utils import shared as C
 from utils.config import pcfg
 from utils.proj_imgtrans import ProjImgTrans
+from .textedit_commands import ClearTextMaskCommand, WarpItemCommand
 
 CANVAS_SCALE_MAX = 10.0
 CANVAS_SCALE_MIN = 0.01
@@ -189,6 +192,8 @@ class Canvas(QGraphicsScene):
     drop_open_folder = Signal(str)
     context_menu_requested = Signal(QPoint, bool)
     incanvas_selection_changed = Signal()
+    warp_edit_mode_changed = Signal(bool)
+    text_mask_edit_mode_changed = Signal(bool)
     switch_text_item = Signal(int, QKeyEvent)
 
     def __init__(self, parent=None):
@@ -199,6 +204,9 @@ class Canvas(QGraphicsScene):
         self.creating_textblock = False
         self.create_block_origin: QPointF = None
         self.editing_textblkitem: TextBlkItem = None
+        self.warp_edit_mode = False
+        self.text_mask_edit_mode = False
+        self.text_mask_brush_px = 18.0
 
         self.gv = CustomGV(self)
         self.gv.scale_down_signal.connect(self.scaleDown)
@@ -428,6 +436,12 @@ class Canvas(QGraphicsScene):
         self.textLayer.setOpacity(transparency)
         self.text_transparency = transparency
 
+    def invalidateTextItemRenderCache(self):
+        for item in self.textLayer.childItems():
+            item.update()
+        self.textLayer.update()
+        self.update()
+
     def adjustScrollBar(self, scrollBar: QScrollBar, factor: float):
         scrollBar.setValue(int(factor * scrollBar.value() + ((factor - 1) * scrollBar.pageStep() / 2)))
 
@@ -472,6 +486,7 @@ class Canvas(QGraphicsScene):
             blk_item = self.txtblkShapeControl.blk_item
             if blk_item is not None and blk_item.isEditing():
                 blk_item.endEdit()
+            self.txtblkShapeControl.setWarpEditing(self.warp_edit_mode)
         if self.hasFocus() and not self.block_selection_signal:
             self.incanvas_selection_changed.emit()
 
@@ -554,6 +569,11 @@ class Canvas(QGraphicsScene):
         return textblk_created
 
     def mouseMoveEvent(self, event: QGraphicsSceneMouseEvent) -> None:
+        if self.textEditMode() and self.text_mask_edit_mode:
+            sel = self.selected_text_items(sort=False)
+            for it in sel:
+                if getattr(it, '_text_mask_drawing', False):
+                    return super().mouseMoveEvent(event)
         if self.mid_btn_pressed:
             new_pos = event.screenPos()
             delta_pos = new_pos - self.pan_initial_pos
@@ -632,6 +652,8 @@ class Canvas(QGraphicsScene):
             self.mid_btn_pressed = True
             self.pan_initial_pos = event.screenPos()
             return
+        if btn == Qt.MouseButton.RightButton and self.textEditMode() and self.text_mask_edit_mode:
+            return super().mousePressEvent(event)
         
         if self.imgtrans_proj.img_valid:
             if self.textblock_mode and len(self.selectedItems()) == 0 and self.textEditMode():
@@ -680,7 +702,7 @@ class Canvas(QGraphicsScene):
         if btn == Qt.MouseButton.RightButton:
             if self.stroke_img_item is not None:
                 self.finish_erasing.emit(self.stroke_img_item)
-            if self.textEditMode() and not textblk_created:
+            if self.textEditMode() and not textblk_created and not self.text_mask_edit_mode:
                 self.context_menu_requested.emit(event.screenPos(), False)
         if btn == Qt.MouseButton.LeftButton:
             if self.stroke_img_item is not None:
@@ -755,8 +777,89 @@ class Canvas(QGraphicsScene):
     def setTextBlockMode(self, mode: bool):
         self.textblock_mode = mode
 
+    def setWarpEditMode(self, enabled: bool):
+        enabled = bool(enabled)
+        if self.warp_edit_mode == enabled:
+            return
+        self.warp_edit_mode = enabled
+        if self.txtblkShapeControl is not None:
+            self.txtblkShapeControl.setWarpEditing(self.warp_edit_mode)
+        self.warp_edit_mode_changed.emit(self.warp_edit_mode)
+
+    def setTextMaskEditMode(self, enabled: bool):
+        enabled = bool(enabled)
+        if self.text_mask_edit_mode == enabled:
+            return
+        self.text_mask_edit_mode = enabled
+        self.text_mask_edit_mode_changed.emit(self.text_mask_edit_mode)
+
+    def _selected_or_controlled_text_items(self):
+        sel = self.selected_text_items(sort=False)
+        if len(sel) == 0 and self.txtblkShapeControl.blk_item is not None:
+            sel = [self.txtblkShapeControl.blk_item]
+        return sel
+
+    def clearTextMask(self):
+        sel = self._selected_or_controlled_text_items()
+        if len(sel) == 1:
+            self.push_undo_command(ClearTextMaskCommand(sel[0]))
+
+    def applyWarpPreset(self, preset: str):
+        preset = str(preset)
+        sel = self._selected_or_controlled_text_items()
+        if len(sel) == 0:
+            return
+        for item in sel:
+            blk = item.blk
+            before = (getattr(blk, 'warp_mode', 'none'),
+                      copy.deepcopy(getattr(blk, 'warp_quad', None)),
+                      copy.deepcopy(getattr(blk, 'warp_mesh_size', None)),
+                      copy.deepcopy(getattr(blk, 'warp_mesh', None)),
+                      float(getattr(blk, 'warp_rise_fall_u', 0.5) or 0.5),
+                      float(getattr(blk, 'warp_rise_fall_amp', 0.0) or 0.0))
+            if preset == 'reset':
+                after = ('none', None, None, None, 0.5, 0.0)
+            else:
+                amp = 0.18
+                br = item.boundingRect()
+                w = float(br.width())
+                h = float(br.height())
+                target_cell_px = 64.0
+                nx = int(max(7, min(25, round(w / target_cell_px) + 1)))
+                ny = int(max(5, min(15, round(h / target_cell_px) + 1)))
+                mesh = []
+                for j in range(ny):
+                    y = j / (ny - 1)
+                    for i in range(nx):
+                        x = i / (nx - 1)
+                        if preset == 'arc_up':
+                            dy = -amp * math.sin(math.pi * x)
+                        elif preset == 'arc_down':
+                            dy = amp * math.sin(math.pi * x)
+                        elif preset == 'arch':
+                            dy = -amp * math.sin(math.pi * x) * (1.0 - y)
+                        else:
+                            dy = amp * math.sin(2 * math.pi * x)
+                        yy = max(0.0, min(1.0, y + dy))
+                        mesh.append([x, yy])
+                if preset == 'arc_up':
+                    ru, ra = 0.5, float(amp)
+                elif preset == 'arc_down':
+                    ru, ra = 0.5, float(-amp)
+                else:
+                    ru, ra = 0.5, 0.0
+                after = ('mesh', None, [nx, ny], mesh, ru, ra)
+            self.push_undo_command(WarpItemCommand(item, before, after, self.txtblkShapeControl))
+
+    def triggerResetAngle(self):
+        self.reset_angle.emit()
+
+    def triggerSqueeze(self):
+        self.squeeze_blk.emit()
+
     def on_create_contextmenu(self, pos: QPoint, is_textpanel: bool):
         if self.textEditMode() and not self.creating_textblock:
+            move_tools_to_sidebar = bool(getattr(pcfg, 'move_text_tools_to_sidebar', False))
             menu = QMenu(self.gv)
             copy_act = menu.addAction(self.tr("Copy"))
             copy_act.setShortcut(QKeySequence.StandardKey.Copy)
@@ -777,6 +880,38 @@ class Canvas(QGraphicsScene):
             layout_act = menu.addAction(self.tr("Auto layout"))
             angle_act = menu.addAction(self.tr("Reset Angle"))
             squeeze_act = menu.addAction(self.tr("Squeeze"))
+            free_transform_act = None
+            text_eraser_act = None
+            clear_text_eraser_act = None
+            warp_actions = {}
+            if not move_tools_to_sidebar:
+                menu.addSeparator()
+
+                free_transform_act = QAction(self.tr("Free Transform"), menu)
+                free_transform_act.setCheckable(True)
+                free_transform_act.setChecked(self.warp_edit_mode)
+                menu.addAction(free_transform_act)
+
+                text_eraser_act = QAction(self.tr("Text Eraser"), menu)
+                text_eraser_act.setCheckable(True)
+                text_eraser_act.setChecked(self.text_mask_edit_mode)
+                menu.addAction(text_eraser_act)
+
+                clear_text_eraser_act = menu.addAction(self.tr("Clear Text Mask"))
+
+                warp_menu = menu.addMenu(self.tr("Warp Preset"))
+                warp_reset = warp_menu.addAction(self.tr("Reset Warp"))
+                warp_arc_up = warp_menu.addAction(self.tr("Arc Up"))
+                warp_arc_down = warp_menu.addAction(self.tr("Arc Down"))
+                warp_arch = warp_menu.addAction(self.tr("Arch"))
+                warp_flag = warp_menu.addAction(self.tr("Flag"))
+                warp_actions = {
+                    warp_reset: 'reset',
+                    warp_arc_up: 'arc_up',
+                    warp_arc_down: 'arc_down',
+                    warp_arch: 'arch',
+                    warp_flag: 'flag',
+                }
             menu.addSeparator()
             translate_act = menu.addAction(self.tr("translate"))
             ocr_act = menu.addAction(self.tr("OCR"))
@@ -803,9 +938,17 @@ class Canvas(QGraphicsScene):
             elif rst == layout_act:
                 self.layout_textblks.emit()
             elif rst == angle_act:
-                self.reset_angle.emit()
+                self.triggerResetAngle()
             elif rst == squeeze_act:
-                self.squeeze_blk.emit()
+                self.triggerSqueeze()
+            elif free_transform_act is not None and rst == free_transform_act:
+                self.setWarpEditMode(not self.warp_edit_mode)
+            elif text_eraser_act is not None and rst == text_eraser_act:
+                self.setTextMaskEditMode(not self.text_mask_edit_mode)
+            elif clear_text_eraser_act is not None and rst == clear_text_eraser_act:
+                self.clearTextMask()
+            elif rst in warp_actions:
+                self.applyWarpPreset(warp_actions[rst])
             elif rst == translate_act:
                 self.run_blktrans.emit(-1)
             elif rst == ocr_act:

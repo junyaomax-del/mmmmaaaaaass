@@ -15,7 +15,7 @@ from .textitem import TextBlkItem, TextBlock
 from .canvas import Canvas
 from .textedit_area import TransTextEdit, SourceTextEdit, TransPairWidget, SelectTextMiniMenu, TextEditListScrollArea, QVBoxLayout, Widget
 from utils.fontformat import FontFormat
-from .textedit_commands import propagate_user_edit, TextEditCommand, ReshapeItemCommand, MoveBlkItemsCommand, AutoLayoutCommand, ApplyFontformatCommand, RotateItemCommand, TextItemEditCommand, TextEditCommand, PageReplaceOneCommand, PageReplaceAllCommand, MultiPasteCommand, ResetAngleCommand, SqueezeCommand
+from .textedit_commands import propagate_user_edit, TextEditCommand, ReshapeItemCommand, MoveBlkItemsCommand, AutoLayoutCommand, ApplyFontformatCommand, RotateItemCommand, TextItemEditCommand, TextEditCommand, PageReplaceOneCommand, PageReplaceAllCommand, MultiPasteCommand, ResetAngleCommand, SqueezeCommand, WarpItemCommand, TextMaskStrokeCommand, ClearTextMaskCommand
 from .text_panel import FontFormatPanel
 from utils.config import pcfg
 from utils import shared
@@ -346,6 +346,7 @@ class SceneTextManager(QObject):
         self.textEditList.rearrange_blks.connect(self.on_rearrange_blks)
         self.formatpanel = textpanel.formatpanel
         self.formatpanel.textstyle_panel.apply_fontfmt.connect(self.onFormatTextblks)
+        self.formatpanel.bind_canvas(canvas)
 
         self.imgtrans_proj = self.canvas.imgtrans_proj
         self.textblk_item_list: List[TextBlkItem] = []
@@ -355,6 +356,14 @@ class SceneTextManager(QObject):
         self.hovering_transwidget : TransTextEdit = None
 
         self.prev_blkitem: TextBlkItem = None
+
+        if hasattr(self.mainwindow, 'configPanel') and hasattr(self.mainwindow.configPanel, 'text_tools_placement_changed'):
+            self.mainwindow.configPanel.text_tools_placement_changed.connect(self.on_text_tools_placement_changed)
+        self.on_text_tools_placement_changed(pcfg.move_text_tools_to_sidebar)
+
+    def on_text_tools_placement_changed(self, enabled: bool):
+        if hasattr(self.formatpanel, 'set_text_tools_visible'):
+            self.formatpanel.set_text_tools_visible(bool(enabled))
 
     def on_switch_textitem(self, switch_delta: int, key_event: QKeyEvent = None, current_editing_widget: Union[SourceTextEdit, TransTextEdit] = None):
         n_blk = len(self.textblk_item_list)
@@ -505,12 +514,14 @@ class SceneTextManager(QObject):
         textblk_item.moved.connect(self.onTextBlkItemMoved)
         textblk_item.reshaped.connect(self.onTextBlkItemReshaped)
         textblk_item.rotated.connect(self.onTextBlkItemRotated)
+        textblk_item.warped.connect(self.onTextBlkItemWarped)
         textblk_item.push_undo_stack.connect(self.on_push_textitem_undostack)
         textblk_item.undo_signal.connect(self.on_textedit_undo)
         textblk_item.redo_signal.connect(self.on_textedit_redo)
         textblk_item.propagate_user_edited.connect(self.on_propagate_textitem_edit)
         textblk_item.doc_size_changed.connect(self.onTextBlkItemSizeChanged)
         textblk_item.pasted.connect(self.onBlkitemPaste)
+        textblk_item.text_mask_stroke_finished.connect(self.onTextMaskStrokeFinished)
         return textblk_item
 
     def deleteTextblkItemList(self, blkitem_list: List[TextBlkItem], p_widget_list: List[TransPairWidget]):
@@ -628,6 +639,16 @@ class SceneTextManager(QObject):
         blk_item = self.txtblkShapeControl.blk_item
         if blk_item:
             self.canvas.push_undo_command(RotateItemCommand(blk_item, new_angle, self.txtblkShapeControl))
+
+    def onTextBlkItemWarped(self, before: object, after: object):
+        item = self.sender()
+        if isinstance(item, TextBlkItem):
+            self.canvas.push_undo_command(WarpItemCommand(item, before, after, self.txtblkShapeControl))
+
+    def onTextMaskStrokeFinished(self, stroke: object):
+        item = self.sender()
+        if isinstance(item, TextBlkItem):
+            self.canvas.push_undo_command(TextMaskStrokeCommand(item, stroke))
 
     def onDeleteBlkItems(self, mode: int):
         selected_blks = self.canvas.selected_text_items()
