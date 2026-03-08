@@ -1,9 +1,10 @@
 @REM dependencies\libraries\py310\python.exe F:\repos\BallonsTranslator\ballontranslator
 @REM @echo %PATH%
 
-cd %~dp0
-
 @echo off
+cd /d "%~dp0"
+
+call chk-conda-env BallonsTranslator 3.12
 
 :: Set the path for PaddleOCR and PyTorch libraries
 set "PADDLE_PATH=%~dp0ballontrans_pylibs_win\Lib\site-packages\torch\lib"
@@ -33,7 +34,8 @@ goto :show_stdout_stderr
 
 
 :launch
-%PYTHON% launch.py  %*
+::%PYTHON% launch.py  %*
+%PYTHON% launch.py  %* -platform windows:fontengine=gdi
 pause
 exit /b
 
